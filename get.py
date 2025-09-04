@@ -5,6 +5,22 @@ import zstandard as zstd
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 import time
+import signal
+import sys
+
+# --- Graceful Shutdown Handling ---
+# This new section makes Ctrl+C work nicely.
+
+# A flag to tell the main loop when to stop.
+exit_gracefully = False
+
+def shutdown_handler(signum, frame):
+    """Signal handler to initiate a graceful shutdown."""
+    global exit_gracefully
+    if not exit_gracefully:
+        print("\nShutdown signal received. Finishing the current book, then exiting...")
+    exit_gracefully = True
+
 
 # --- Configuration ---
 CACHE_DIR = "cache"
@@ -35,6 +51,7 @@ def create_compression_dictionary(urls: list[str]):
 
     samples = []
     for url in sample_urls:
+        if exit_gracefully: break
         try:
             print(f"Fetching dictionary sample: {url}")
             response = requests.get(url, impersonate="chrome110", timeout=10)
@@ -45,8 +62,8 @@ def create_compression_dictionary(urls: list[str]):
         except requests.errors.RequestsError as e:
             print(f"Could not download sample page {url} for dictionary: {e}")
 
-    if not samples:
-        print("Failed to download any sample pages. Cannot create dictionary.")
+    if not samples or exit_gracefully:
+        print("Failed to download sample pages. Cannot create dictionary.")
         return
 
     # Train the dictionary
@@ -72,20 +89,20 @@ def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: 
     Returns:
         The HTML content of the page as a string.
     """
-    book_id_match = re.search(r"/(\d+)", url)
-    if not book_id_match:
+    id_match = re.search(r"/(\d+)", url)
+    if not id_match:
         raise ValueError("Could not find a book ID in the URL.")
-    book_id = book_id_match.group(1)
-    cache_path = os.path.join(CACHE_DIR, f"{book_id}.zst")
+    id = id_match.group(1)
+    cache_path = os.path.join(CACHE_DIR, f"{id}.zst")
 
     if os.path.exists(cache_path):
-        print(f"Loading from cache for book ID: {book_id}")
+        print(f"Loading from cache for book ID: {id}")
         with open(cache_path, "rb") as f:
             compressed_data = f.read()
         decompressed_data = decompressor.decompress(compressed_data)
         return decompressed_data.decode('utf-8')
 
-    print(f"Downloading and caching page for book ID: {book_id}")
+    print(f"Downloading and caching page for book ID: {id}")
     try:
         response = requests.get(url, impersonate="chrome110", timeout=10)
         response.raise_for_status()
@@ -102,13 +119,13 @@ def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: 
 
 # --- HTML Parsing ---
 
-def parse_book_data(html_content: str, book_id: str) -> dict | None:
+def parse_book_data(html_content: str, id: str) -> dict | None:
     """
     Parses the raw HTML of a Goodreads book page to extract specific details.
 
     Args:
         html_content: The HTML of the page.
-        book_id: The unique ID of the book.
+        id: The unique ID of the book.
 
     Returns:
         A dictionary containing the book's details, or None if parsing fails.
@@ -117,10 +134,10 @@ def parse_book_data(html_content: str, book_id: str) -> dict | None:
         return None
 
     soup = BeautifulSoup(html_content, 'html.parser')
-    book_data = {"book_id": book_id}
+    book_data = {"id": id}
 
     title_tag = soup.find('h1', {'data-testid': 'bookTitle'})
-    book_data['book_title'] = title_tag.text.strip() if title_tag else None
+    book_data['title'] = title_tag.text.strip() if title_tag else None
 
     author_tag = soup.find('span', {'data-testid': 'name'})
     book_data['author'] = author_tag.text.strip() if author_tag else None
@@ -131,16 +148,16 @@ def parse_book_data(html_content: str, book_id: str) -> dict | None:
     num_ratings_tag = soup.find('span', {'data-testid': 'ratingsCount'})
     if num_ratings_tag:
         num_text = re.sub(r'\D', '', num_ratings_tag.text)
-        book_data['number_of_ratings'] = int(num_text) if num_text.isdigit() else None
+        book_data['num_ratings'] = int(num_text) if num_text.isdigit() else None
     else:
-        book_data['number_of_ratings'] = None
+        book_data['num_ratings'] = None
 
     description_container = soup.find('div', {'data-testid': 'description'})
     if description_container:
         description_tag = description_container.find('span', class_='Formatted')
-        book_data['book_description'] = description_tag.text.strip() if description_tag else None
+        book_data['description'] = description_tag.text.strip() if description_tag else None
     else:
-        book_data['book_description'] = None
+        book_data['description'] = None
 
     genres_list = []
     genres_container = soup.find('div', {'data-testid': 'genresList'})
@@ -167,8 +184,12 @@ def main():
 
     # 1. Create the compression dictionary using sample URLs if it doesn't exist
     # This only runs once.
-    sample_urls = [f"https://www.goodreads.com/book/show/{i}" for i in range(1, DICT_SAMPLE_SIZE + 1)]
-    create_compression_dictionary(sample_urls)
+    try:
+        sample_urls = [f"https://www.goodreads.com/book/show/{i}" for i in range(1, DICT_SAMPLE_SIZE + 1)]
+        create_compression_dictionary(sample_urls)
+    except KeyboardInterrupt:
+        print("\nProcess interrupted during dictionary creation. Exiting.")
+        return
     
     # Exit if dictionary could not be created
     if not os.path.exists(DICT_PATH):
@@ -192,7 +213,7 @@ def main():
                     f.seek(-2, os.SEEK_CUR)
                 last_line = f.readline().decode('utf-8')
                 last_book = json.loads(last_line)
-                start_id = int(last_book['book_id']) + 1
+                start_id = int(last_book['id']) + 1
                 print(f"Found last saved book. Restarting from book ID: {start_id}")
         except (IOError, json.JSONDecodeError, IndexError, KeyError, TypeError):
             print(f"Could not read last ID from {output_filename}. Will check existing cache files.")
@@ -215,27 +236,45 @@ def main():
 
     # 4. Loop through all book IDs, process, and save
     current_id = start_id
-    while True: # This loop will run forever
-        url = f"https://www.goodreads.com/book/show/{current_id}"
-        html = download_and_cache(url, compressor, decompressor)
-        
-        if not html:
-            print(f"Skipping parsing for book ID {current_id} due to download failure.")
+    while not exit_gracefully: # The loop will stop when the flag is set
+        try:
+            url = f"https://www.goodreads.com/book/show/{current_id}"
+            html = download_and_cache(url, compressor, decompressor)
+            
+            # If shutdown was requested during download, exit the loop now
+            if exit_gracefully:
+                break
+            
+            if not html:
+                print(f"Skipping parsing for book ID {current_id} due to download failure.")
+                current_id += 1
+                continue
+
+            book_info = parse_book_data(html, str(current_id))
+            
+            # If shutdown was requested during parsing, exit loop before saving
+            if exit_gracefully:
+                break
+
+            if book_info and book_info.get('title'):
+                with open(output_filename, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(book_info) + '\n')
+                print(f"Successfully processed and saved data for book ID: {current_id}")
+            else:
+                print(f"Could not parse complete data for book ID: {current_id}")
+            
             current_id += 1
-            continue
+            # Pause between requests to be polite to the server
+            time.sleep(1) 
+        except KeyboardInterrupt:
+            # If Ctrl+C is pressed during a download or sleep, the handler
+            # sets the flag. We just need to break the loop here.
+            break
+    
+    print("\nProcess finished. Exiting gracefully.")
 
-        book_info = parse_book_data(html, str(current_id))
-
-        if book_info and book_info.get('book_title'):
-            with open(output_filename, 'a', encoding='utf-8') as f:
-                f.write(json.dumps(book_info) + '\n')
-            print(f"Successfully processed and saved data for book ID: {current_id}")
-        else:
-            print(f"Could not parse complete data for book ID: {current_id}")
-        
-        current_id += 1
-        # Pause between requests to be polite to the server
-        time.sleep(1) 
 
 if __name__ == "__main__":
+    # Register the signal handler for SIGINT (Ctrl+C)
+    signal.signal(signal.SIGINT, shutdown_handler)
     main()
