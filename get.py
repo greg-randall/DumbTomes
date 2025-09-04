@@ -8,6 +8,8 @@ import time
 import signal
 import sys
 import yaml
+import argparse
+from colorama import Fore, init
 
 # --- Graceful Shutdown Handling ---
 exit_gracefully = False
@@ -16,7 +18,7 @@ def shutdown_handler(signum, frame):
     """Signal handler to initiate a graceful shutdown."""
     global exit_gracefully
     if not exit_gracefully:
-        print("\nShutdown signal received. Finishing the current book, then exiting...")
+        print(f"\n{Fore.YELLOW}Shutdown signal received. Finishing the current book, then exiting...")
     exit_gracefully = True
 
 # --- Configuration Loading ---
@@ -26,10 +28,10 @@ def load_config(path="config.yaml"):
         with open(path, 'r') as f:
             return yaml.safe_load(f)
     except FileNotFoundError:
-        print(f"Error: Configuration file '{path}' not found. Exiting.")
+        print(f"{Fore.RED}Error: Configuration file '{path}' not found. Exiting.")
         sys.exit(1)
     except yaml.YAMLError as e:
-        print(f"Error parsing YAML file '{path}': {e}. Exiting.")
+        print(f"{Fore.RED}Error parsing YAML file '{path}': {e}. Exiting.")
         sys.exit(1)
 
 CONFIG = load_config()
@@ -60,13 +62,13 @@ def create_compression_dictionary(urls: list[str]):
     does not already exist.
     """
     if os.path.exists(DICT_PATH):
-        print("Compression dictionary already exists.")
+        print(f"{Fore.GREEN}Compression dictionary already exists.")
         return
 
     print(f"Creating compression dictionary from {DICT_SAMPLE_SIZE} sample pages...")
     sample_urls = urls[:DICT_SAMPLE_SIZE]
     if not sample_urls:
-        print("Not enough URLs to create a dictionary.")
+        print(f"{Fore.RED}Not enough URLs to create a dictionary.")
         return
 
     samples = []
@@ -74,60 +76,61 @@ def create_compression_dictionary(urls: list[str]):
         if exit_gracefully: break
         try:
             print(f"Fetching dictionary sample: {url}")
-            response, _ = download_page(url)
+            # The sleep time is not needed here, but we must unpack all 3 return values
+            response, _, _ = download_page(url)
             if response:
                 samples.append(response.content)
             time.sleep(DICTIONARY_SAMPLE_SLEEP)
         except Exception as e:
-            print(f"Could not download sample page {url} for dictionary: {e}")
+            print(f"{Fore.RED}Could not download sample page {url} for dictionary: {e}")
 
     if not samples or exit_gracefully:
-        print("Failed to download sample pages. Cannot create dictionary.")
+        print(f"{Fore.RED}Failed to download sample pages. Cannot create dictionary.")
         return
 
     dict_data = zstd.train_dictionary(DICT_SIZE, samples)
     with open(DICT_PATH, "wb") as f:
         f.write(dict_data.as_bytes())
-    print(f"Compression dictionary created and saved to: {DICT_PATH}")
+    print(f"{Fore.GREEN}Compression dictionary created and saved to: {DICT_PATH}")
 
 
 # --- Caching and Downloading ---
 
-def download_page(url: str) -> tuple[requests.Response | None, str | None]:
+def download_page(url: str) -> tuple[requests.Response | None, str | None, float]:
     """
-    Downloads a page with a retry mechanism and specific HTTP status code handling.
-
-    Returns:
-        A tuple containing the response object and an error message string, if any.
+    Downloads a page with retries and returns the response, error, and total sleep time.
     """
+    total_sleep_time = 0.0
     for attempt in range(MAX_RETRIES):
         if exit_gracefully:
-            return None, "Shutdown signal received."
+            return None, "Shutdown signal received.", total_sleep_time
         try:
             response = requests.get(url, impersonate="chrome110", timeout=REQUEST_TIMEOUT)
 
             if response.status_code == 200:
-                return response, None
+                return response, None, total_sleep_time
             elif response.status_code == 404:
-                print(f"Book not found (404): {url}")
-                return None, "not_found"
+                return None, "not_found", total_sleep_time
             elif response.status_code == 429:
-                print(f"Rate limited (429). Pausing for {RATE_LIMIT_PAUSE} seconds...")
+                print(f"{Fore.YELLOW}Rate limited (429). Pausing for {RATE_LIMIT_PAUSE} seconds...")
                 time.sleep(RATE_LIMIT_PAUSE)
+                total_sleep_time += RATE_LIMIT_PAUSE
             else:
                 response.raise_for_status()
 
         except requests.errors.RequestsError as e:
             wait_time = RETRY_BACKOFF_FACTOR ** attempt
-            print(f"Error downloading {url}: {e}. Retrying in {wait_time}s... (Attempt {attempt + 1}/{MAX_RETRIES})")
+            print(f"{Fore.RED}Error downloading {url}: {e}. Retrying in {wait_time:.2f}s... (Attempt {attempt + 1}/{MAX_RETRIES})")
             time.sleep(wait_time)
+            total_sleep_time += wait_time
 
-    return None, f"Failed to download after {MAX_RETRIES} attempts."
+    return None, f"Failed to download after {MAX_RETRIES} attempts.", total_sleep_time
 
 
-def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: zstd.ZstdDecompressor) -> str:
+def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: zstd.ZstdDecompressor) -> tuple[str, bool, float]:
     """
-    Downloads HTML content, caching it using zstd compression.
+    Downloads or retrieves HTML from cache.
+    Returns the HTML content, a boolean for cache status, and total sleep time.
     """
     id_match = re.search(r"/(\d+)", url)
     if not id_match:
@@ -136,29 +139,25 @@ def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: 
     cache_path = os.path.join(CACHE_DIR, f"{id}.zst")
 
     if os.path.exists(cache_path):
-        print(f"Loading from cache for book ID: {id}")
         with open(cache_path, "rb") as f:
             compressed_data = f.read()
         decompressed_data = decompressor.decompress(compressed_data)
-        return decompressed_data.decode('utf-8')
+        return decompressed_data.decode('utf-8'), True, 0.0 # True=from_cache, 0.0=sleep_time
 
-    print(f"Downloading and caching page for book ID: {id}")
+    response, error_message, sleep_time = download_page(url)
 
-    response, error_message = download_page(url)
-
-    if error_message == "not_found":
-        return ""
-
-    if not response:
-        print(f"Download failed for {url}: {error_message}")
-        return ""
+    if error_message == "not_found" or not response:
+        if error_message != "not_found":
+            print(f"{Fore.RED}Download failed for {url}: {error_message}")
+        return "", False, sleep_time
 
     html_content = response.text
     compressed_data = compressor.compress(html_content.encode('utf-8'))
     with open(cache_path, "wb") as f:
         f.write(compressed_data)
 
-    return html_content
+    return html_content, False, sleep_time # False=not_from_cache
+
 
 # --- HTML Parsing ---
 
@@ -171,14 +170,12 @@ def parse_book_data(html_content: str, id: str) -> dict | None:
 
     not_found_string = "Sorry, we couldn’t find the page you were looking for."
     if not_found_string.lower() in html_content.lower():
-        print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
         return None
 
     soup = BeautifulSoup(html_content, 'html.parser')
 
     title_tag = soup.find('h1', {'data-testid': 'bookTitle'})
     if not title_tag:
-        print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
         return None
 
     book_data = {"id": id}
@@ -218,7 +215,7 @@ def parse_book_data(html_content: str, id: str) -> dict | None:
 
 # --- Main Execution ---
 
-def main():
+def main(verbose: bool):
     """
     Main function to run the scraper.
     """
@@ -231,11 +228,11 @@ def main():
         sample_urls = [f"https://www.goodreads.com/book/show/{i}" for i in range(1, DICT_SAMPLE_SIZE + 1)]
         create_compression_dictionary(sample_urls)
     except KeyboardInterrupt:
-        print("\nProcess interrupted during dictionary creation. Exiting.")
+        print(f"\n{Fore.YELLOW}Process interrupted during dictionary creation. Exiting.")
         return
 
     if not os.path.exists(DICT_PATH):
-        print("Cannot proceed without a compression dictionary.")
+        print(f"{Fore.RED}Cannot proceed without a compression dictionary.")
         return
 
     with open(DICT_PATH, "rb") as f:
@@ -253,9 +250,9 @@ def main():
                 last_line = f.readline().decode('utf-8')
                 last_book = json.loads(last_line)
                 start_id = int(last_book['id']) + 1
-                print(f"Found last saved book. Restarting from book ID: {start_id}")
+                print(f"Found last saved book. Restarting from book ID: {Fore.GREEN}{start_id}")
         except (IOError, json.JSONDecodeError, IndexError, KeyError, TypeError):
-            print(f"Could not read last ID from {output_filename}. Will check existing cache files.")
+            print(f"{Fore.YELLOW}Could not read last ID from {output_filename}. Will check existing cache files.")
             max_id = 0
             for f in os.listdir(CACHE_DIR):
                 if f.endswith('.zst'):
@@ -267,48 +264,100 @@ def main():
                         continue
             if max_id > 0:
                 start_id = max_id + 1
-                print(f"Found last cached file. Restarting from book ID: {start_id}")
+                print(f"Found last cached file. Restarting from book ID: {Fore.GREEN}{start_id}")
             else:
                  print("Starting fresh from book ID: 1")
 
     current_id = start_id
     while not exit_gracefully:
         try:
+            # --- Timing and Processing Start ---
+            t0 = time.monotonic()
             url = f"https://www.goodreads.com/book/show/{current_id}"
-            html = download_and_cache(url, compressor, decompressor)
+            html, from_cache, sleep_time = download_and_cache(url, compressor, decompressor)
+            t1 = time.monotonic()
 
             if exit_gracefully: break
 
-            if not html:
-                print(f"Skipping processing for book ID {current_id} due to download failure or invalid page.")
-                current_id += 1
-                time.sleep(LOOP_SLEEP)
-                continue
-
             book_info = parse_book_data(html, str(current_id))
+            t2 = time.monotonic()
 
             if exit_gracefully: break
 
             if book_info:
                 with open(output_filename, 'a', encoding='utf-8') as f:
                     f.write(json.dumps(book_info) + '\n')
-                print(f"Successfully processed and saved data for book ID: {current_id}")
+            t3 = time.monotonic()
+            # --- Timing and Processing End ---
+
+            # --- Output Formatting ---
+            download_duration = t1 - t0
+            parse_duration = t2 - t1
+            write_duration = t3 - t2
+            total_duration = t3 - t0
+
+            status_str = f"{Fore.BLUE}Cache Hit:" if from_cache else f"{Fore.GREEN}Downloading:"
+            if not book_info and not html:
+                 status_str = f"{Fore.YELLOW}Not Found:"
+
+            base_info = f"{status_str} ID {current_id:<6}"
+
+            if book_info:
+                title = book_info.get('title', 'N/A')
+                author = book_info.get('author', 'N/A')
+                details = f"{Fore.GREEN}Success: '{title}' by {author}"
+                if verbose:
+                    active_dl = download_duration - sleep_time
+                    dl_timing_str = f"DL: {download_duration:.2f}s [{sleep_time:.2f}s sleep; {active_dl:.2f}s DL]"
+                    timing = (f"Total: {total_duration:.2f}s "
+                              f"({dl_timing_str}, Parse: {parse_duration:.2f}s, Write: {write_duration:.2f}s)")
+                else:
+                    timing = f"Processed in {total_duration:.2f}s"
+                print(f"{base_info} | {details} | {timing}")
+
             else:
-                print(f"Could not parse data for book ID: {current_id}. The page may have an unexpected format.")
+                details = f"{Fore.YELLOW}Failure: Could not parse data."
+                if verbose:
+                    active_dl = download_duration - sleep_time
+                    dl_timing_str = f"DL: {download_duration:.2f}s [{sleep_time:.2f}s sleep; {active_dl:.2f}s DL]"
+                    timing = (f"Total: {total_duration:.2f}s "
+                              f"({dl_timing_str}, Parse: {parse_duration:.2f}s)")
+                else:
+                    timing = f"Time: {total_duration:.2f}s"
+                print(f"{base_info} | {details} | {timing}")
 
             current_id += 1
+
+            if verbose and LOOP_SLEEP > 0:
+                print(f"{Fore.YELLOW}--- Pausing for {LOOP_SLEEP}s... ---")
+
             time.sleep(LOOP_SLEEP)
+
         except KeyboardInterrupt:
             break
         except Exception as e:
-            print(f"An unexpected error occurred for book ID {current_id}: {e}")
-            print(f"Continuing with the next book in {ERROR_SLEEP} seconds...")
+            print(f"{Fore.RED}An unexpected error occurred for book ID {current_id}: {e}")
+            print(f"{Fore.YELLOW}Continuing with the next book in {ERROR_SLEEP} seconds...")
             current_id += 1
             time.sleep(ERROR_SLEEP)
 
-    print("\nProcess finished. Exiting gracefully.")
+    print(f"\n{Fore.BLUE}Process finished. Exiting gracefully.")
 
 
 if __name__ == "__main__":
+    # Initialize colorama to automatically reset colors after each print
+    init(autoreset=True)
+
+    parser = argparse.ArgumentParser(
+        description="Scrape book data from Goodreads with caching and compression.",
+        formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument(
+        '-v', '--verbose',
+        action='store_true',
+        help='Enable verbose output with a breakdown of processing time.'
+    )
+    args = parser.parse_args()
+
     signal.signal(signal.SIGINT, shutdown_handler)
-    main()
+    main(verbose=args.verbose)
