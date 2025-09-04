@@ -72,7 +72,6 @@ def create_compression_dictionary(urls: list[str]):
 
 # --- Caching and Downloading ---
 
-# NEW: A dedicated function for downloading with retries
 def download_page(url: str) -> tuple[requests.Response | None, str | None]:
     """
     Downloads a page with a retry mechanism and specific HTTP status code handling.
@@ -95,9 +94,7 @@ def download_page(url: str) -> tuple[requests.Response | None, str | None]:
             elif response.status_code == 429:
                 print(f"Rate limited (429). Pausing for {RATE_LIMIT_PAUSE} seconds...")
                 time.sleep(RATE_LIMIT_PAUSE)
-                # Continue to the next retry attempt after the pause
             else:
-                # For other client/server errors (like 500, 503)
                 response.raise_for_status()
 
         except requests.errors.RequestsError as e:
@@ -111,7 +108,6 @@ def download_page(url: str) -> tuple[requests.Response | None, str | None]:
 def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: zstd.ZstdDecompressor) -> str:
     """
     Downloads HTML content, caching it using zstd compression.
-    This function is now more robust by using the new download_page function.
     """
     id_match = re.search(r"/(\d+)", url)
     if not id_match:
@@ -131,7 +127,6 @@ def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: 
     response, error_message = download_page(url)
 
     if error_message == "not_found":
-        # Don't cache a 'not found' page, just return empty
         return ""
     
     if not response:
@@ -154,12 +149,20 @@ def parse_book_data(html_content: str, id: str) -> dict | None:
     if not html_content:
         return None
 
+    # NEW: Check for a "soft 404" where the page says it's not found,
+    # even if the server returned a 200 OK status.
+    not_found_string = "Sorry, we couldn’t find the page you were looking for."
+    if not_found_string.lower() in html_content.lower():
+        # This print statement creates the first part of your requested output
+        print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
+        # Returning None here will trigger the second message in the main loop
+        return None
+
     soup = BeautifulSoup(html_content, 'html.parser')
     
-    # NEW: Check if the page looks like a real book page.
-    # If the title is missing, it might be an error or CAPTCHA page.
     title_tag = soup.find('h1', {'data-testid': 'bookTitle'})
     if not title_tag:
+        # This is now a fallback for other pages that aren't the specific "not found" page
         print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
         return None
 
@@ -264,14 +267,14 @@ def main():
             if not html:
                 print(f"Skipping processing for book ID {current_id} due to download failure or invalid page.")
                 current_id += 1
-                time.sleep(1) # Still wait a bit before the next one
+                time.sleep(1) 
                 continue
 
             book_info = parse_book_data(html, str(current_id))
             
             if exit_gracefully: break
 
-            if book_info: # Simplified the check, parse_book_data already ensures title exists
+            if book_info:
                 with open(output_filename, 'a', encoding='utf-8') as f:
                     f.write(json.dumps(book_info) + '\n')
                 print(f"Successfully processed and saved data for book ID: {current_id}")
@@ -282,7 +285,6 @@ def main():
             time.sleep(1) 
         except KeyboardInterrupt:
             break
-        # NEW: Catch any other unexpected error to prevent the whole script from crashing
         except Exception as e:
             print(f"An unexpected error occurred for book ID {current_id}: {e}")
             print("Continuing with the next book in 5 seconds...")
