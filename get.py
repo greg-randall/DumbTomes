@@ -7,6 +7,7 @@ from curl_cffi import requests
 import time
 import signal
 import sys
+import yaml
 
 # --- Graceful Shutdown Handling ---
 exit_gracefully = False
@@ -18,16 +19,38 @@ def shutdown_handler(signum, frame):
         print("\nShutdown signal received. Finishing the current book, then exiting...")
     exit_gracefully = True
 
-# --- Configuration ---
-CACHE_DIR = "cache"
-DICT_PATH = os.path.join(CACHE_DIR, "compression.dict")
-DICT_SAMPLE_SIZE = 25
-DICT_SIZE = 300 * 1024 # 300 KB
+# --- Configuration Loading ---
+def load_config(path="config.yaml"):
+    """Loads the YAML configuration file."""
+    try:
+        with open(path, 'r') as f:
+            return yaml.safe_load(f)
+    except FileNotFoundError:
+        print(f"Error: Configuration file '{path}' not found. Exiting.")
+        sys.exit(1)
+    except yaml.YAMLError as e:
+        print(f"Error parsing YAML file '{path}': {e}. Exiting.")
+        sys.exit(1)
 
-# NEW: Configuration for network requests
-MAX_RETRIES = 3 # How many times to retry a failed download
-RETRY_BACKOFF_FACTOR = 2 # Multiplier for retry wait time (e.g., 2s, 4s, 8s)
-RATE_LIMIT_PAUSE = 60 # Seconds to wait if we get a rate limit (429) error
+CONFIG = load_config()
+
+# --- Configuration from file ---
+CACHE_DIR = CONFIG['cache']['directory']
+DICT_FILENAME = CONFIG['dictionary']['filename']
+DICT_PATH = os.path.join(CACHE_DIR, DICT_FILENAME)
+DICT_SAMPLE_SIZE = CONFIG['dictionary']['sample_size']
+DICT_SIZE = CONFIG['dictionary']['size_kb'] * 1024
+
+MAX_RETRIES = CONFIG['network']['max_retries']
+RETRY_BACKOFF_FACTOR = CONFIG['network']['backoff_factor']
+RATE_LIMIT_PAUSE = CONFIG['network']['rate_limit_pause']
+REQUEST_TIMEOUT = CONFIG['network']['request_timeout']
+
+OUTPUT_FILENAME = CONFIG['scraping']['output_filename']
+DICTIONARY_SAMPLE_SLEEP = CONFIG['dictionary']['sample_sleep']
+LOOP_SLEEP = CONFIG['scraping']['loop_sleep']
+ERROR_SLEEP = CONFIG['scraping']['error_sleep']
+
 
 # --- Dictionary Management ---
 
@@ -51,12 +74,10 @@ def create_compression_dictionary(urls: list[str]):
         if exit_gracefully: break
         try:
             print(f"Fetching dictionary sample: {url}")
-            # We can use our robust download function here too
-            response, _ = download_page(url) # We don't need the content, just the response
+            response, _ = download_page(url)
             if response:
                 samples.append(response.content)
-            # Be respectful to the server
-            time.sleep(0.5)
+            time.sleep(DICTIONARY_SAMPLE_SLEEP)
         except Exception as e:
             print(f"Could not download sample page {url} for dictionary: {e}")
 
@@ -83,11 +104,10 @@ def download_page(url: str) -> tuple[requests.Response | None, str | None]:
         if exit_gracefully:
             return None, "Shutdown signal received."
         try:
-            response = requests.get(url, impersonate="chrome110", timeout=15)
+            response = requests.get(url, impersonate="chrome110", timeout=REQUEST_TIMEOUT)
 
-            # Check for specific status codes
             if response.status_code == 200:
-                return response, None # Success!
+                return response, None
             elif response.status_code == 404:
                 print(f"Book not found (404): {url}")
                 return None, "not_found"
@@ -123,16 +143,16 @@ def download_and_cache(url: str, compressor: zstd.ZstdCompressor, decompressor: 
         return decompressed_data.decode('utf-8')
 
     print(f"Downloading and caching page for book ID: {id}")
-    
+
     response, error_message = download_page(url)
 
     if error_message == "not_found":
         return ""
-    
+
     if not response:
         print(f"Download failed for {url}: {error_message}")
         return ""
-    
+
     html_content = response.text
     compressed_data = compressor.compress(html_content.encode('utf-8'))
     with open(cache_path, "wb") as f:
@@ -149,20 +169,15 @@ def parse_book_data(html_content: str, id: str) -> dict | None:
     if not html_content:
         return None
 
-    # NEW: Check for a "soft 404" where the page says it's not found,
-    # even if the server returned a 200 OK status.
     not_found_string = "Sorry, we couldn’t find the page you were looking for."
     if not_found_string.lower() in html_content.lower():
-        # This print statement creates the first part of your requested output
         print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
-        # Returning None here will trigger the second message in the main loop
         return None
 
     soup = BeautifulSoup(html_content, 'html.parser')
-    
+
     title_tag = soup.find('h1', {'data-testid': 'bookTitle'})
     if not title_tag:
-        # This is now a fallback for other pages that aren't the specific "not found" page
         print(f"Could not find a title for book ID {id}. Page might not be a valid book page.")
         return None
 
@@ -207,7 +222,7 @@ def main():
     """
     Main function to run the scraper.
     """
-    output_filename = "books.jsonl"
+    output_filename = OUTPUT_FILENAME
 
     if not os.path.exists(CACHE_DIR):
         os.makedirs(CACHE_DIR)
@@ -218,7 +233,7 @@ def main():
     except KeyboardInterrupt:
         print("\nProcess interrupted during dictionary creation. Exiting.")
         return
-    
+
     if not os.path.exists(DICT_PATH):
         print("Cannot proceed without a compression dictionary.")
         return
@@ -261,17 +276,17 @@ def main():
         try:
             url = f"https://www.goodreads.com/book/show/{current_id}"
             html = download_and_cache(url, compressor, decompressor)
-            
+
             if exit_gracefully: break
-            
+
             if not html:
                 print(f"Skipping processing for book ID {current_id} due to download failure or invalid page.")
                 current_id += 1
-                time.sleep(1) 
+                time.sleep(LOOP_SLEEP)
                 continue
 
             book_info = parse_book_data(html, str(current_id))
-            
+
             if exit_gracefully: break
 
             if book_info:
@@ -280,16 +295,16 @@ def main():
                 print(f"Successfully processed and saved data for book ID: {current_id}")
             else:
                 print(f"Could not parse data for book ID: {current_id}. The page may have an unexpected format.")
-            
+
             current_id += 1
-            time.sleep(1) 
+            time.sleep(LOOP_SLEEP)
         except KeyboardInterrupt:
             break
         except Exception as e:
             print(f"An unexpected error occurred for book ID {current_id}: {e}")
-            print("Continuing with the next book in 5 seconds...")
+            print(f"Continuing with the next book in {ERROR_SLEEP} seconds...")
             current_id += 1
-            time.sleep(5)
+            time.sleep(ERROR_SLEEP)
 
     print("\nProcess finished. Exiting gracefully.")
 
