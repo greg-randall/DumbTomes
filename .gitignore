@@ -3,3 +3,5 @@ cache/*
 *.txt
 *.html
 *.zst
+*.log
+*.7z

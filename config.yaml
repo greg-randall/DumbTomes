@@ -1,5 +1,18 @@
 # Configuration for the book scraper
 
+scraping:
+  output_filename: "books.jsonl"
+  loop_sleep: 0 # Set to 0 for maximum speed
+  error_sleep: 5 # Seconds to wait after an unexpected error
+  threads: 6 # Increased for more concurrent downloads
+  batch_write_size: 100 # How many records to write to the file at once
+
+network:
+  max_retries: 3
+  backoff_factor: 3 # Multiplier for retry wait time (e.g., 2s, 4s, 8s)
+  rate_limit_pause: 60 # Seconds to wait if we get a 429 (rate limit) error
+  request_timeout: 15 # Seconds to wait for a server response
+
 cache:
   directory: "cache"
 
@@ -8,14 +21,3 @@ dictionary:
   sample_size: 25
   size_kb: 300 # The size of the compression dictionary in kilobytes
   sample_sleep: 0.5 # Seconds to wait between fetching pages for the dictionary
-
-network:
-  max_retries: 3
-  backoff_factor: 3 # Multiplier for retry wait time (e.g., 2s, 4s, 8s)
-  rate_limit_pause: 60 # Seconds to wait if we get a 429 (rate limit) error
-  request_timeout: 15 # Seconds to wait for a server response
-
-scraping:
-  output_filename: "books.jsonl"
-  loop_sleep: 0.1 # Seconds to wait between processing each book
-  error_sleep: 5 # Seconds to wait after an unexpected error
