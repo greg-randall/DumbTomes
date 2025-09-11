@@ -33,7 +33,10 @@ def save_ids_to_file(output_file, book_ids_set):
         print(f"{Fore.RED}  - Error saving file: {e}")
         return len(book_ids_set)
 
-def scrape_single_list(list_url, max_book_pages_per_list, all_book_ids, output_file, debug_mode):
+# --- CHANGE START ---
+# Updated the function to accept the completed_lists_file path
+def scrape_single_list(list_url, max_book_pages_per_list, all_book_ids, output_file, completed_lists_file, debug_mode):
+# --- CHANGE END ---
     """
     Worker function to scrape a single book list. Designed to be run in a thread.
     """
@@ -85,8 +88,17 @@ def scrape_single_list(list_url, max_book_pages_per_list, all_book_ids, output_f
         
         time.sleep(0.25) # Small delay to be polite
         
-    if total_found_for_this_list > 0:
-        print(f"{Fore.GREEN}[{thread_name}] Finished list {list_name}. Found {total_found_for_this_list} new IDs in total.")
+    # --- CHANGE START ---
+    # After the loop finishes (or breaks), mark this list as completed.
+    if not shutdown_requested:
+        with file_lock:
+            try:
+                with open(completed_lists_file, 'a', encoding='utf-8') as f:
+                    f.write(f"{list_url}\n")
+                print(f"{Fore.GREEN}[{thread_name}] Finished and marked {list_name} as complete. Found {total_found_for_this_list} new IDs.")
+            except IOError as e:
+                print(f"{Fore.RED}[{thread_name}] Error saving completed list URL: {e}")
+    # --- CHANGE END ---
 
 
 def main():
@@ -115,6 +127,10 @@ def main():
         sys.exit(0)
 
     output_file = Path(args.output)
+    # --- CHANGE START ---
+    completed_lists_file = Path('completed_lists.txt') # New file to track completed lists
+    # --- CHANGE END ---
+    
     all_book_ids = set()
     base_url = "https://www.goodreads.com"
 
@@ -123,6 +139,16 @@ def main():
         with open(output_file, 'r') as f:
             all_book_ids.update(int(line.strip()) for line in f if line.strip().isdigit())
         print(f"Loaded {len(all_book_ids)} existing book IDs.")
+
+    # --- CHANGE START ---
+    # Load the set of already completed list URLs
+    completed_lists = set()
+    if completed_lists_file.exists():
+        print(f"{Fore.YELLOW}Found existing completed lists file. Loading...")
+        with open(completed_lists_file, 'r', encoding='utf-8') as f:
+            completed_lists.update(line.strip() for line in f if line.strip())
+        print(f"Loaded {len(completed_lists)} completed list URLs to skip.")
+    # --- CHANGE END ---
 
     # --- Phase 1: Sequentially collect all unique list URLs ---
     print(f"\n{Fore.BLUE}--- Collecting all list URLs to scrape. This may take a moment... ---")
@@ -155,28 +181,43 @@ def main():
         print(f"\n{Fore.YELLOW}Shutdown requested during URL collection. Exiting.")
         sys.exit(0)
 
-    print(f"{Fore.GREEN}--- Collected {len(list_urls_to_scrape)} unique lists to scrape. ---")
+    # --- CHANGE START ---
+    # Filter out the lists that have already been completed
+    initial_count = len(list_urls_to_scrape)
+    list_urls_to_scrape -= completed_lists
+    remaining_count = len(list_urls_to_scrape)
+    
+    print(f"{Fore.GREEN}--- Collected {initial_count} unique lists.")
+    print(f"{Fore.YELLOW}--- Skipping {initial_count - remaining_count} lists that were already completed.")
+    print(f"{Fore.CYAN}--- {remaining_count} lists remaining to scrape. ---")
+    # --- CHANGE END ---
 
     # --- Phase 2: Scrape URLs concurrently using a thread pool ---
-    print(f"\n{Fore.BLUE}--- Starting scrape with {args.threads} threads... ---")
-    try:
-        with ThreadPoolExecutor(max_workers=args.threads, thread_name_prefix='Scraper') as executor:
-            # Submit all tasks to the executor
-            futures = {executor.submit(scrape_single_list, url, args.max_book_pages_per_list, all_book_ids, output_file, args.debug) for url in list_urls_to_scrape}
-            
-            for future in as_completed(futures):
-                if shutdown_requested:
-                    # This won't stop running tasks, but prevents waiting for new ones.
-                    break
-                try:
-                    future.result() # To catch and print exceptions from threads
-                except Exception as exc:
-                    print(f"{Fore.RED}A thread generated an exception: {exc}")
+    if remaining_count > 0: # Only start threads if there's work to do
+        print(f"\n{Fore.BLUE}--- Starting scrape with {args.threads} threads... ---")
+        try:
+            with ThreadPoolExecutor(max_workers=args.threads, thread_name_prefix='Scraper') as executor:
+                # --- CHANGE START ---
+                # Submit all tasks to the executor, passing the new argument
+                futures = {executor.submit(scrape_single_list, url, args.max_book_pages_per_list, all_book_ids, output_file, completed_lists_file, args.debug) for url in list_urls_to_scrape}
+                # --- CHANGE END ---
+                
+                for future in as_completed(futures):
+                    if shutdown_requested:
+                        # This won't stop running tasks, but prevents waiting for new ones.
+                        break
+                    try:
+                        future.result() # To catch and print exceptions from threads
+                    except Exception as exc:
+                        print(f"{Fore.RED}A thread generated an exception: {exc}")
+        finally:
+            print(f"\n{Fore.GREEN}Script finished or was interrupted.")
+    else:
+        print(f"\n{Fore.GREEN}No new lists to scrape. Everything is up to date.")
 
-    finally:
-        print(f"\n{Fore.GREEN}Script finished or was interrupted.")
-        final_count = save_ids_to_file(output_file, all_book_ids)
-        print(f"A total of {final_count} unique book IDs were saved to '{output_file}'.")
+
+    final_count = save_ids_to_file(output_file, all_book_ids)
+    print(f"A total of {final_count} unique book IDs were saved to '{output_file}'.")
 
 
 if __name__ == "__main__":
